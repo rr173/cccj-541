@@ -1,0 +1,448 @@
+"""Allocations a descriptor's size grows are checked before they are made."""
+
+import io
+import logging
+import tracemalloc
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from psd_tools.api import numpy_io, utils
+from psd_tools.api.adjustments import GradientFill
+from psd_tools.api.layers import Layer
+from psd_tools.api.psd_image import PSDImage
+from psd_tools.api.utils import dimension_limit
+from psd_tools.composite import effects, paint
+from psd_tools.composite.paint import draw_pattern_fill
+from psd_tools.composite.reach import stroke_reach
+from psd_tools.constants import Tag
+from psd_tools.psd.descriptor import Descriptor, Double, Enumerated, UnitFloat
+from psd_tools.terminology import Enum, Key
+
+from ..utils import full_name
+
+# Far past the per-axis limit however the value is spent.
+HUGE = 1e9
+GROWN = "descriptor value grows"
+
+
+def _pattern() -> tuple[PSDImage, Descriptor, tuple[int, ...]]:
+    psd = PSDImage.open(full_name("layers-minimal/pattern-fill.psd"))
+    desc = psd[0].tagged_blocks.get_data(Tag.PATTERN_FILL_SETTING)
+    pattern = psd._get_pattern(desc[b"Ptrn"][Key.ID].value.rstrip("\x00"))
+    assert pattern is not None
+    return psd, desc, numpy_io.get_pattern(pattern).shape
+
+
+def _panel(psd: PSDImage, desc: Descriptor) -> np.ndarray:
+    pattern = psd._get_pattern(desc[b"Ptrn"][Key.ID].value.rstrip("\x00"))
+    assert pattern is not None
+    return numpy_io.get_pattern(pattern)
+
+
+@pytest.mark.parametrize("scale", [float("inf"), float("nan")])
+def test_a_non_finite_pattern_scale_is_rejected(scale: float) -> None:
+    psd, desc, _ = _pattern()
+    desc[b"Scl "] = Double(scale)
+    with pytest.raises(ValueError, match="not finite"):
+        draw_pattern_fill(psd.viewbox, psd, desc)
+
+
+@pytest.mark.parametrize("percent", [HUGE, 0.0, -50.0])
+def test_a_pattern_scale_does_not_size_the_allocation(percent: float) -> None:
+    """The viewport is sampled from the panel, so the scale only moves the samples."""
+    psd, desc, _ = _pattern()
+    desc[b"Scl "] = Double(percent)
+    color, _ = draw_pattern_fill((0, 0, 40, 30), psd, desc)
+    assert color is not None and color.shape[:2] == (30, 40)
+    assert np.isfinite(color).all()
+
+
+def test_a_pattern_is_sampled_bilinearly_above_half_size() -> None:
+    """A two-pixel ramp doubled is the ramp read between its pixels, wrapping."""
+    ramp = np.array([[[0.0], [1.0]]], dtype=np.float32)
+    wide = paint._sample_axis(ramp, 1, 0, 4, 0, 2.0)
+    assert wide.shape == (1, 4, 1) and wide.dtype == np.float32
+    assert np.allclose(wide[0, :, 0], [0.0, 0.5, 1.0, 0.5])
+    tall = paint._sample_axis(ramp.transpose(1, 0, 2), 0, 0, 4, 0, 2.0)
+    assert np.allclose(tall[:, 0, 0], [0.0, 0.5, 1.0, 0.5])
+
+
+def test_a_pattern_is_box_averaged_at_or_below_half_size() -> None:
+    ramp = np.arange(4, dtype=np.float32)[None, :, None]
+    halved = paint._sample_axis(ramp, 1, 0, 2, 0, 0.5)
+    assert np.allclose(halved[0, :, 0], [0.5, 2.5])
+    whole = paint._sample_axis(ramp, 1, 0, 1, 0, 0.25)
+    assert np.allclose(whole[0, :, 0], [1.5])
+
+
+def test_a_sampled_pattern_starts_at_its_anchor() -> None:
+    ramp = np.arange(4, dtype=np.float32)[None, :, None]
+    sampled = paint._sample_axis(ramp, 1, 10, 6, 7, 1.0)
+    assert np.allclose(sampled[0, :, 0], [3, 0, 1, 2, 3, 0])
+
+
+def test_a_sampled_pattern_keeps_its_channels_apart() -> None:
+    panel = np.zeros((2, 2, 3), dtype=np.float32)
+    panel[..., 1] = 0.5
+    panel[..., 2] = 1.0
+    for scale in (3.0, 0.4):
+        out = paint._sample_axis(
+            paint._sample_axis(panel, 1, 0, 5, 0, scale), 0, 0, 5, 0, scale
+        )
+        assert out.shape == (5, 5, 3)
+        assert np.allclose(out.reshape(-1, 3), [0.0, 0.5, 1.0], atol=1e-6)
+
+
+@pytest.mark.parametrize("percent", [30.0, 50.0, 170.0])
+def test_the_sampling_estimate_covers_its_traced_peak(percent: float) -> None:
+    psd, desc, _ = _pattern()
+    desc[b"Scl "] = Double(percent)
+    panel = _panel(psd, desc)
+    viewport = (0, 0, 1200, 1000)
+    tracemalloc.start()
+    try:
+        draw_pattern_fill(viewport, psd, desc)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak <= paint._sample_peak_bytes(panel, 1000, 1200)
+
+
+def test_the_sampled_pattern_is_checked_at_the_viewport() -> None:
+    psd, desc, _ = _pattern()
+    panel = _panel(psd, desc)
+    viewport = (0, 0, 2000, 2000)
+    peak = paint._sample_peak_bytes(panel, 2000, 2000)
+
+    psd._max_alloc_bytes = peak
+    draw_pattern_fill(viewport, psd, desc)
+    psd._max_alloc_bytes = peak - 1
+    with pytest.raises(ValueError, match="over the configured budget"):
+        draw_pattern_fill(viewport, psd, desc)
+
+
+def test_an_empty_pattern_viewport_is_not_rejected() -> None:
+    psd, desc, _ = _pattern()
+    # Room for the pattern's own decode, none for any tiling.
+    psd._max_alloc_bytes = 1 << 20
+    color, _ = draw_pattern_fill((0, 0, 0, 0), psd, desc)
+    assert color is not None and color.size == 0
+
+
+def _stroke_desc(size: float) -> tuple[PSDImage, Layer, Descriptor]:
+    psd = PSDImage.open(full_name("effects/outside-stroke.psd"))
+    layer = psd[0]
+    (effect,) = layer.effects.find("stroke")
+    effect.descriptor[Key.SizeKey] = Double(size)
+    return psd, layer, effect.descriptor
+
+
+@pytest.mark.parametrize("size", [251.0, 1e5, HUGE, 1e300])
+def test_a_stroke_size_past_photoshops_limit_is_drawn_at_the_limit(
+    size: float,
+) -> None:
+    _, layer, desc = _stroke_desc(effects._MAX_STROKE_SIZE)
+    limit = effects.stroke_bbox(layer.bbox, desc)
+    desc[Key.SizeKey] = Double(size)
+    assert effects.stroke_bbox(layer.bbox, desc) == limit
+
+
+@pytest.mark.parametrize("size", [float("inf"), float("nan")])
+def test_a_non_finite_stroke_size_is_rejected(size: float) -> None:
+    _, layer, desc = _stroke_desc(size)
+    with pytest.raises(ValueError, match="not finite"):
+        effects.stroke_bbox(layer.bbox, desc)
+
+
+def test_a_forged_stroke_size_renders_as_the_limit() -> None:
+    limit, _, _ = _stroke_desc(effects._MAX_STROKE_SIZE)
+    forged, _, _ = _stroke_desc(HUGE)
+    assert np.array_equal(
+        np.asarray(limit.composite(ignore_preview=True).convert("RGBA")),
+        np.asarray(forged.composite(ignore_preview=True).convert("RGBA")),
+    )
+
+
+def test_the_stroke_box_is_checked_at_its_peak_per_pixel() -> None:
+    _, layer, desc = _stroke_desc(50.0)
+    grown = effects.stroke_bbox(layer.bbox, desc)
+    peak = (grown[2] - grown[0]) * (grown[3] - grown[1]) * effects._STROKE_BYTES
+
+    assert effects.stroke_bbox(layer.bbox, desc, peak) == grown
+    with pytest.raises(ValueError, match="over the configured budget"):
+        effects.stroke_bbox(layer.bbox, desc, peak - 1)
+
+
+def test_a_gradient_stroke_box_is_checked_at_the_gradient_peak() -> None:
+    _, layer, desc = _stroke_desc(50.0)
+    desc[Key.PaintType] = Enumerated(typeID=b"FrFl", enum=Enum.GradientFill)
+    grown = effects.stroke_bbox(layer.bbox, desc)
+    peak = (grown[2] - grown[0]) * (grown[3] - grown[1]) * paint.GRADIENT_FILL_BYTES
+
+    assert effects.stroke_bbox(layer.bbox, desc, peak) == grown
+    with pytest.raises(ValueError, match="over the configured budget"):
+        effects.stroke_bbox(layer.bbox, desc, peak - 1)
+
+
+def test_an_empty_stroke_box_is_returned_untouched() -> None:
+    _, _, desc = _stroke_desc(HUGE)
+    assert effects.stroke_bbox((5, 5, 5, 9), desc, 1) == (5, 5, 5, 9)
+
+
+def test_a_stroke_over_budget_is_dropped_from_the_reach_and_the_render(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Both callers read the failed box as an unreadable stroke."""
+    psd, layer, _ = _stroke_desc(HUGE)
+    psd._max_alloc_bytes = 1_000_000
+    with caplog.at_level(logging.DEBUG, logger="psd_tools.composite.reach"):
+        assert stroke_reach(layer) == layer.bbox
+        forged = np.asarray(psd.composite(ignore_preview=True).convert("RGBA"))
+    assert any("Cannot measure a stroke effect" in r.message for r in caplog.records)
+
+    off = PSDImage.open(full_name("effects/outside-stroke.psd"))
+    for effect in off[0].effects.find("stroke"):
+        effect.descriptor[Key.Enabled] = False
+    plain = np.asarray(off.composite(ignore_preview=True).convert("RGBA"))
+    assert np.array_equal(forged, plain)
+
+
+def _vector_stroke() -> tuple[PSDImage, Layer, Descriptor]:
+    psd = PSDImage.open(full_name("effects/stroke-composite.psd"))
+    layer = next(x for x in psd.descendants() if x.name == "Plain")
+    assert layer.stroke is not None and layer.has_vector_mask()
+    return psd, layer, layer.stroke._data
+
+
+@pytest.mark.parametrize(
+    ("width", "message"), [(HUGE, GROWN), (float("inf"), "not finite")]
+)
+def test_a_forged_vector_stroke_width_is_rejected_without_a_budget(
+    width: float, message: str
+) -> None:
+    psd, _, desc = _vector_stroke()
+    unit = desc[b"strokeStyleLineWidth"].unit
+    desc[b"strokeStyleLineWidth"] = UnitFloat(value=width, unit=unit)
+    with pytest.raises(ValueError, match=message):
+        psd.composite(force=True, ignore_preview=True)
+
+
+def test_the_vector_stroke_fill_is_checked_at_the_grown_box() -> None:
+    psd, layer, desc = _vector_stroke()
+    unit = desc[b"strokeStyleLineWidth"].unit
+    width = 200
+    desc[b"strokeStyleLineWidth"] = UnitFloat(value=float(width), unit=unit)
+    left, top, right, bottom = layer.bbox
+    fill = (right - left + 2 * width) * (bottom - top + 2 * width) * 3 * 4
+
+    psd._max_alloc_bytes = fill
+    psd.composite(force=True, ignore_preview=True)
+    psd._max_alloc_bytes = fill - 1
+    with pytest.raises(ValueError, match="over the configured budget"):
+        psd.composite(force=True, ignore_preview=True)
+
+
+def test_the_vector_stroke_fill_is_bounded_by_the_larger_of_viewport_and_layer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    psd, layer, desc = _vector_stroke()
+    unit = desc[b"strokeStyleLineWidth"].unit
+    width = 300
+    desc[b"strokeStyleLineWidth"] = UnitFloat(value=float(width), unit=unit)
+    left, top, right, bottom = layer.bbox
+    grown = (right - left + 2 * width) * (bottom - top + 2 * width)
+    viewport = psd.width * psd.height
+    assert grown > 4 * max(viewport, (right - left) * (bottom - top))
+
+    monkeypatch.setattr(utils, "GROWTH_FLOOR_PIXELS", grown)
+    psd.composite(force=True, ignore_preview=True)
+    monkeypatch.setattr(utils, "GROWTH_FLOOR_PIXELS", grown - 1)
+    with pytest.raises(ValueError, match=GROWN):
+        psd.composite(force=True, ignore_preview=True)
+
+
+def test_a_denormal_stroke_size_still_grows_the_box_by_a_pixel_and_its_edge() -> None:
+    _, layer, desc = _stroke_desc(5e-324)
+    left, top, right, bottom = layer.bbox
+    assert effects.stroke_bbox(layer.bbox, desc) == (
+        left - 2,
+        top - 2,
+        right + 2,
+        bottom + 2,
+    )
+
+
+def test_tile_rounding_past_the_axis_limit_is_not_rejected() -> None:
+    """The limit is on the viewport, not on the tile that covers it."""
+    psd, desc, shape = _pattern()
+    desc[b"Scl "] = Double(100.0)
+    width = 29999
+    assert -(-width // shape[1]) * shape[1] > 30000
+    color, _ = draw_pattern_fill((0, 0, width, 1), psd, desc)
+    assert color is not None and color.shape[:2] == (1, width)
+
+
+def test_a_gradient_vector_stroke_fill_is_checked_at_its_own_peak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    psd, layer, desc = _vector_stroke()
+    monkeypatch.setattr(desc[b"strokeStyleContent"], "classID", b"gradientLayer")
+    monkeypatch.setattr(
+        paint,
+        "create_fill_desc",
+        lambda layer, desc, viewport, anchor=None: (
+            np.zeros((viewport[3] - viewport[1], viewport[2] - viewport[0], 3)),
+            None,
+        ),
+    )
+    left, top, right, bottom = layer.bbox
+    grow = 2 * int(desc[b"strokeStyleLineWidth"].value)
+    peak = (right - left + grow) * (bottom - top + grow) * paint.GRADIENT_FILL_BYTES
+
+    psd._max_alloc_bytes = peak
+    psd.composite(force=True, ignore_preview=True)
+    psd._max_alloc_bytes = peak - 1
+    with pytest.raises(ValueError, match="over the configured budget"):
+        psd.composite(force=True, ignore_preview=True)
+
+
+def test_an_inset_stroke_size_does_not_grow_the_distance_search_past_the_canvas() -> (
+    None
+):
+    """The search offsets stop at the canvas edge, whatever the stroke's size."""
+    psd, _, desc = _stroke_desc(1e5)
+    desc[Key.Style] = Enumerated(typeID=b"FStl", enum=Enum.InsetFrame)
+    rows, cols = np.mgrid[:18, :18]
+    disc = np.clip(8.0 - np.hypot(rows - 8.5, cols - 8.5) + 0.5, 0.0, 1.0)
+    assert ((disc > 0) & (disc < 1)).any(), "an antialiased edge to search from"
+    shape = disc.astype(np.float32)[:, :, None]
+
+    tracemalloc.start()
+    try:
+        effects.draw_stroke_effect_split((0, 0, 18, 18), shape, desc, psd)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 10_000_000
+
+
+def test_a_forged_pattern_record_is_rejected_by_the_fill() -> None:
+    """The fill hands its budget to the decode, which sizes from the record."""
+    psd, desc, _ = _pattern()
+    pattern = psd._get_pattern(desc[b"Ptrn"][Key.ID].value.rstrip("\x00"))
+    assert pattern is not None
+    for c in pattern.data.channels:
+        if c.is_written:
+            c.rectangle = (0, 0, 20000, 20000)
+            c.data = b"\x00" * 40000
+    pattern.data.rectangle = (0, 0, 20000, 20000)
+    psd._max_alloc_bytes = 1 << 28
+    with pytest.raises(ValueError, match="over the configured budget"):
+        draw_pattern_fill(psd.viewbox, psd, desc)
+
+
+@pytest.mark.parametrize("percent", [50.0, 170.0])
+@pytest.mark.parametrize("viewport", [(0, 0, 30000, 1), (0, 0, 1, 30000)])
+def test_the_sampling_estimate_covers_a_thin_viewport_of_a_tiny_panel(
+    monkeypatch: pytest.MonkeyPatch, percent: float, viewport: tuple[int, int, int, int]
+) -> None:
+    """Along a long axis the coordinate arrays outweigh the pixels."""
+    psd, desc, _ = _pattern()
+    desc[b"Scl "] = Double(percent)
+    panel = np.arange(4, dtype=np.float32).reshape(2, 2, 1)
+    monkeypatch.setattr(numpy_io, "get_pattern", lambda pattern, budget=None: panel)
+    tracemalloc.start()
+    try:
+        draw_pattern_fill(viewport, psd, desc)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    height, width = viewport[3] - viewport[1], viewport[2] - viewport[0]
+    assert peak <= paint._sample_peak_bytes(panel, height, width)
+
+
+@pytest.mark.parametrize("viewport", [(0, 0, 0, 10**8), (0, 0, 10**8, 0)])
+def test_a_viewport_with_one_empty_axis_allocates_nothing_along_the_other(
+    viewport: tuple[int, int, int, int],
+) -> None:
+    psd, desc, _ = _pattern()
+    tracemalloc.start()
+    try:
+        color, _ = draw_pattern_fill(viewport, psd, desc)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert color is not None and color.size == 0
+    assert color.shape == (viewport[3], viewport[2], color.shape[2])
+    assert peak < 1_000_000
+
+
+def test_a_gradient_fill_is_checked_at_its_layer_box() -> None:
+    psd = PSDImage.open(full_name("layers-minimal/gradient-fill.psd"))
+    layer = psd[0]
+    fill = layer.width * layer.height * paint.GRADIENT_FILL_BYTES
+
+    psd._max_alloc_bytes = fill
+    layer.composite(force=True)
+    psd._max_alloc_bytes = fill - 1
+    with pytest.raises(ValueError, match="over the configured budget"):
+        layer.composite(force=True)
+
+
+def test_a_gradient_fill_wider_than_the_format_allows_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    psd = PSDImage.open(full_name("layers-minimal/gradient-fill.psd"))
+    layer = psd[0]
+    monkeypatch.setattr(
+        type(layer), "bbox", property(lambda _: (-(2**30), 0, 2**30, 4))
+    )
+    with pytest.raises(ValueError, match="per axis"):
+        layer.composite(force=True)
+
+
+def test_a_vertical_gradient_overlay_is_checked_at_its_layer_box() -> None:
+    psd = PSDImage.open(full_name("gradient-geometry/pixel-90-base.psd"))
+    layer = psd[0]
+    desc = next(iter(layer.effects)).descriptor
+    assert paint._vertical_overlay_geometry(layer, desc) is not None
+    fill = layer.width * layer.height * paint.GRADIENT_FILL_BYTES
+
+    psd._max_alloc_bytes = fill
+    paint.draw_gradient_overlay(layer, desc)
+    psd._max_alloc_bytes = fill - 1
+    with pytest.raises(ValueError, match="over the configured budget"):
+        paint.draw_gradient_overlay(layer, desc)
+
+
+@pytest.mark.parametrize("viewport", [(0, 0, 10**8, 0), (0, 0, 0, 10**8)])
+def test_a_gradient_viewport_with_one_empty_axis_is_bounded_along_the_other(
+    viewport: tuple[int, int, int, int],
+) -> None:
+    psd = PSDImage.open(full_name("layers-minimal/gradient-fill.psd"))
+    with pytest.raises(ValueError, match="per axis"):
+        paint._check_gradient_size(psd[0], viewport)
+    paint._check_gradient_size(psd[0], (0, 0, 0, 0))
+
+
+def test_a_stroke_gradient_on_a_one_pixel_high_box_is_bounded_along_its_width() -> None:
+    psd = PSDImage.open(full_name("stroke.psd"))
+    layer = next(x for x in psd if x.name == "Shape 1")
+    assert layer.stroke is not None
+    content = layer.stroke._data[b"strokeStyleContent"]
+    assert content.classID == b"gradientLayer"
+    with pytest.raises(ValueError, match="per axis"):
+        paint.create_fill_desc(layer, content, (0, 0, 10**8, 0))
+
+
+def test_a_lab_gradient_fill_with_a_forged_box_is_rejected_at_once() -> None:
+    """One byte of the layer record makes the box far taller than the format allows (#1124)."""
+    data = bytearray(Path(full_name("colormodes/4x4_16bit_lab.psd")).read_bytes())
+    data[17536] = 57
+    psd = PSDImage.open(io.BytesIO(bytes(data)))
+    layer = next(x for x in psd.descendants() if isinstance(x, GradientFill))
+    assert layer.height > dimension_limit(psd.version)
+    with pytest.raises(ValueError, match="per axis"):
+        psd.composite(force=True)
