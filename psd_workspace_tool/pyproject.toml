@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "psd-workspace"
+dynamic = ["version"]
+authors = [{ name = "psd-workspace contributors" }]
+description = "Re-openable layered revision workspace over a read-only RGB8 PSD base draft"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["psd_workspace*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "psd_workspace.__version__" }
