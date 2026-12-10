@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "psd-recolor"
+version = "1.0.0"
+description = "Streaming local recoloring of 8-bit RGB PSD/PSB pixel layers and their merged preview"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Packaging design team tooling" }]
+keywords = ["photoshop", "psd", "psb", "rle", "packbits", "recolor"]
+
+[project.scripts]
+psd-recolor = "psd_recolor.__main__:main"
+
+[tool.setuptools]
+packages = ["psd_recolor"]
