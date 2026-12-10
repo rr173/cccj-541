@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "psd-smartpack"
+version = "1.0.0"
+description = "Package PSD/PSB masters with external/embedded smart-object PNG and PSD/PSB sources into a relocatable, psd-tools-readable work package."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Prepress packaging tooling" }]
+keywords = ["photoshop", "psd", "psb", "smart-object", "packaging", "png", "psd-tools"]
+dependencies = [
+    "psd-tools>=1.27.0",
+    "attrs>=23.0.0",
+    "Pillow>=10.3.0",
+    "numpy>=1.22",
+]
+
+[project.scripts]
+psd-smartpack = "psd_smartpack.__main__:main"
+
+[tool.setuptools]
+packages = ["psd_smartpack"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = ""
