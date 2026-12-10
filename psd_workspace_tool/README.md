@@ -34,6 +34,72 @@ Python 进程通过 Unix socket 同时服务多个调用者，编辑各自领取
   提交、仍有效的凭据、已确认的保留起点继续生效；未确认的操作整体
   生效或整体舍弃。
 
+## 具名试色单与放行单
+
+两位编辑可以在同一个工作区各自开一张**具名试色单**，不必复制工作区：
+
+```python
+sheet_a = ws.create_trial_sheet("编辑A", version=0)
+sheet_b = ws.create_trial_sheet("编辑B", base_version=0)
+
+# 试色改动只属于对应试色单；同一格可在两张单上分别试色。
+rev_a = ws.submit_trial(sheet_a, [(1, 0, 0, color_a)])
+assert ws.read_trial(sheet_a, 1, 0, 0) == color_a
+assert ws.read(None, 1, 0, 0) == base_color  # 正式稿尚未变化
+```
+
+试色单从一个可领取的正式版本开出；未试色的格继续读到该版本的颜色。
+每张单的底色由内部快照钉住，因此后续 `gc()` 推进正式保留起点后，
+试色单的底色、历史试色修订和审签结果仍可读取。
+
+审签人从一张或多张试色单圈出**已经试色**的格，生成一张放行单：
+
+```python
+order = ws.create_release_order(
+    [
+        ("编辑A", [(1, 0, 0)]),
+        (sheet_b, [(1, 1, 0), (1, 2, 0)]),
+    ],
+    name="第一批印前放行",
+)
+
+# 放行单保存审签当时的具体试色修订；之后试色单再提交不会改变它。
+approved_color = ws.read_release_order_tile(order, 1, 0, 0)
+```
+
+同一张放行单中的正式目标格 `(layer, tx, ty)` 不得重复，即使它们来自
+不同试色单。圈选只写审签记录，不修改正式稿，也不阻止其他格继续试色。
+
+交印时整张放行单原子进入正式历史：
+
+```python
+receipt = ws.deliver_release_order(order)
+formal_version = receipt["version"]
+assert ws.read(None, 1, 0, 0) == approved_color
+
+# 没有收到回执时重送同一张单：返回原正式版本，不另生版本。
+assert ws.deliver_release_order(order)["version"] == formal_version
+```
+
+交印前会检查两类漂移，并一次性列出全部问题格及变更侧：
+
+* `side="trial"`：该格在本放行单审签后又在试色单上提交过；
+  即使新颜色与审签颜色相同，也算一次新提交。
+* `side="formal"`：该正式格自对应试色单开出的正式版本之后被写过；
+  即使颜色后来改回原值，也按版本号判定为改过。
+
+任一所选格漂移时，`deliver_release_order()` 抛出
+`ReleaseConflictError`（仍是 `ConflictError`），其 `changes` 列出
+`tile`、`side`、`sheet_id`、`approved_revision`/`current_revision`
+或 `base_version`/`last_version`；整张放行单不生效，未交付颜色不会
+出现在正式稿。与本单所选格无关的正式改动不影响交印。失败的交印
+不占正式版本号；成功回执和放行单状态随日志重开恢复。
+
+整理不会等待试色单或待交印单：`gc(G)` 照常推进正式保留起点。
+整理进行中发出的无冲突放行单仍可在整理返回前交印成功；整理前
+领取的正式快照、试色单底色、审签记录、冲突判定所需的完整逐格
+最后写入版本，以及成功交印回执均继续可用。
+
 ## 磁盘占用
 
 整理后每个色样格只保留：保留起点处的基线一份、起点之后的全部版本、
@@ -94,24 +160,35 @@ ws.close()
 ws/
   workspace.json    配置：底稿路径与 sha256（底稿被改动会拒绝打开）
   journal.log       追加式操作日志（JSON 行 + CRC32），重开时的唯一事实来源
-  data/vNNNNNNNN.bin  每笔已确认批次的格子载荷
+  data/vNNNNNNNN.bin  每笔正式批次/放行交印的格子载荷
+  trial_data/tNNNNNNNN.bin  每笔试色单提交的格子载荷
   workspace.lock    文件锁，保证同一工作区只有一个进程打开
   server.sock       调用方 socket
 ```
 
+日志记录除正式批次 `c`、凭据 `n/r` 和整理 `g` 外，还包括试色单 `s`、
+试色提交 `t`、放行单审签 `a`；带 `order` 的正式 `c` 记录同时是
+放行交印的原子版本与幂等回执。
+
 ## 错误约定
 
-所有可预期的拒绝都带稳定的 `code`：`conflict`（附 `conflicts` 冲突格
-列表）、`unknown_credential`、`released_credential`、
+所有可预期的拒绝都带稳定的 `code`：基础工作区有 `conflict`（附
+`conflicts` 冲突格列表）、`unknown_credential`、`released_credential`、
 `version_out_of_range`、`invalid_tile`、`bad_tile_data`、
 `duplicate_tile`、`empty_batch`、`unknown_version`、`retention_regress`、
-`gc_in_progress`、`workspace_in_use`、`base_mismatch`、`corrupt_data`。
+`gc_in_progress`、`workspace_in_use`、`base_mismatch`、`corrupt_data`；
+试色/放行流程另有 `unknown_trial_sheet`、`trial_sheet_name_exists`、
+`unknown_trial_revision`、`tile_not_trialed`、`empty_release_order`、
+`duplicate_tile`（放行单目标重复）、`unknown_release_order`、
+`release_order_name_exists`、`tile_not_in_order` 和
+`release_conflict`（附 `changes`，每项标明 `tile` 与 `side`）。
 
 ## 测试
 
 ```bash
 python tests/run_all.py        # 全部
 python tests/test_workspace.py # 语义：图层/格子/快照/冲突/整理（进程内）
+python tests/test_review.py    # 试色单/放行单/双侧冲突/幂等交印/GC 交错/恢复
 python tests/test_server.py    # 多调用者并发、竞态、优雅停机
 python tests/test_gc.py        # 验收：2048 次覆盖 + 24 MiB 预算 + 整理并发
 python tests/test_crash.py     # SIGKILL 恢复、撕裂日志、孤儿文件

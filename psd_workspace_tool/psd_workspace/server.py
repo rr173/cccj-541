@@ -12,7 +12,12 @@ Methods: ``info``, ``status``, ``create_credential`` (``version``?),
 ``release_credential`` (``cred_id``), ``read`` (``cred_id`` or null for
 current, ``layer``, ``tx``, ``ty``), ``commit`` (``cred_id``, ``tiles``:
 ``[{layer, tx, ty, data}]`` with base64 data), ``gc``
-(``retention_start``), ``shutdown``.
+(``retention_start``), trial sheets (``create_trial_sheet``,
+``list_trial_sheets``, ``get_trial_sheet``, ``submit_trial``,
+``read_trial``), release orders (``create_release_order``,
+``get_release_order``, ``list_release_orders``, ``check_release_order``,
+``read_release_order_tile``, ``deliver_release_order``), and
+``shutdown``.
 """
 
 from __future__ import annotations
@@ -39,6 +44,23 @@ def _err(code: str, message: str, **fields) -> dict:
     resp = {"ok": False, "code": code, "message": message}
     resp.update(fields)
     return resp
+
+
+def _decode_tiles(raw_tiles) -> list:
+    if not isinstance(raw_tiles, list):
+        raise WorkspaceError("bad_request", "tiles must be a list")
+    tiles = []
+    for item in raw_tiles:
+        if not isinstance(item, dict):
+            raise WorkspaceError("bad_request", "each tile must be an object")
+        try:
+            data = base64.b64decode(item.get("data", ""), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise WorkspaceError("bad_request", "tile data must be base64") from exc
+        tiles.append(
+            (item.get("layer"), item.get("tx"), item.get("ty"), data)
+        )
+    return tiles
 
 
 class WorkspaceServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -78,22 +100,138 @@ class WorkspaceServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer
                 )
                 return _ok(data=base64.b64encode(data).decode("ascii"))
             if method == "commit":
-                tiles = []
-                raw_tiles = req.get("tiles")
-                if not isinstance(raw_tiles, list):
-                    return _err("bad_request", "tiles must be a list")
-                for item in raw_tiles:
-                    if not isinstance(item, dict):
-                        return _err("bad_request", "each tile must be an object")
-                    try:
-                        data = base64.b64decode(item.get("data", ""), validate=True)
-                    except (binascii.Error, ValueError):
-                        return _err("bad_request", "tile data must be base64")
-                    tiles.append(
-                        (item.get("layer"), item.get("tx"), item.get("ty"), data)
-                    )
+                tiles = _decode_tiles(req.get("tiles"))
                 version = self.core.commit(req.get("cred_id"), tiles)
                 return _ok(version=version)
+            if method in (
+                "create_trial_sheet",
+                "open_trial_sheet",
+                "create_trial",
+                "create_sheet",
+                "open_sheet",
+                "create_color_sheet",
+                "create_proof_sheet",
+                "create_swatch_sheet",
+            ):
+                sheet = self.core.create_trial_sheet(
+                    req.get("name"),
+                    req.get("version"),
+                    base_version=req.get("base_version"),
+                    base=req.get("base"),
+                    credential_id=req.get("credential_id"),
+                    cred_id=req.get("cred_id"),
+                )
+                return _ok(
+                    sheet_id=int(sheet),
+                    name=sheet.name,
+                    base_version=sheet.base_version,
+                )
+            if method in ("list_trial_sheets", "list_sheets", "list_color_sheets"):
+                return _ok(sheets=self.core.list_trial_sheets())
+            if method in ("get_trial_sheet", "get_sheet", "get_color_sheet", "get_trial"):
+                return _ok(
+                    sheet=self.core.get_trial_sheet(
+                        req.get("sheet", req.get("sheet_id"))
+                    )
+                )
+            if method in (
+                "submit_trial",
+                "commit_trial",
+                "trial_commit",
+                "update_trial",
+                "submit_sheet",
+                "commit_sheet",
+                "submit_color",
+                "commit_color",
+                "add_trial_tiles",
+            ):
+                tiles = _decode_tiles(req.get("tiles"))
+                revision = self.core.submit_trial(
+                    req.get("sheet", req.get("sheet_id")), tiles
+                )
+                return _ok(revision=revision)
+            if method in ("read_trial", "read_trial_tile", "read_sheet_tile", "read_color_sheet"):
+                data = self.core.read_trial(
+                    req.get("sheet", req.get("sheet_id")),
+                    req.get("layer"),
+                    req.get("tx"),
+                    req.get("ty"),
+                    revision=req.get("revision"),
+                )
+                return _ok(data=base64.b64encode(data).decode("ascii"))
+            if method in (
+                "create_release_order",
+                "create_approval",
+                "create_approval_order",
+                "approve_release_order",
+                "approve_tiles",
+                "circle_tiles",
+                "make_release_order",
+                "create_review_order",
+                "create_print_order",
+                "create_delivery_order",
+            ):
+                order = self.core.create_release_order(
+                    req.get("selections", req.get("groups")),
+                    req.get("name", req.get("order_name")),
+                    req.get("tiles"),
+                    items=req.get("items"),
+                    groups=req.get("groups"),
+                )
+                return _ok(
+                    order_id=int(order),
+                    name=order.name,
+                    status=order.status,
+                    version=order.version,
+                    order=self.core.get_release_order(order),
+                )
+            if method in (
+                "get_release_order",
+                "get_approval",
+                "get_approval_order",
+                "get_order",
+            ):
+                return _ok(
+                    order=self.core.get_release_order(
+                        req.get("order", req.get("order_id"))
+                    )
+                )
+            if method in ("list_release_orders", "list_approvals", "list_orders"):
+                return _ok(orders=self.core.list_release_orders())
+            if method in ("check_release_order", "check_approval", "check_order"):
+                return _ok(
+                    **self.core.check_release_order(
+                        req.get("order", req.get("order_id"))
+                    )
+                )
+            if method in (
+                "read_release_order_tile",
+                "read_approval_tile",
+                "read_order_tile",
+            ):
+                data = self.core.read_release_order_tile(
+                    req.get("order", req.get("order_id")),
+                    req.get("layer"),
+                    req.get("tx"),
+                    req.get("ty"),
+                )
+                return _ok(data=base64.b64encode(data).decode("ascii"))
+            if method in (
+                "deliver_release_order",
+                "deliver_approval",
+                "deliver_order",
+                "submit_release_order",
+                "submit_order",
+                "release_order",
+                "publish_release_order",
+                "publish_order",
+                "print_release_order",
+                "print_order",
+            ):
+                receipt = self.core.deliver_release_order(
+                    req.get("order", req.get("order_id"))
+                )
+                return _ok(**receipt)
             if method == "gc":
                 return _ok(**self.core.gc(req.get("retention_start")))
             if method == "shutdown":

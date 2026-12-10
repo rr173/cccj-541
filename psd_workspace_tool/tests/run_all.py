@@ -13,6 +13,7 @@ import time
 SUITES = [
     "test_workspace.py",
     "test_server.py",
+    "test_review.py",
     "test_gc.py",
     "test_crash.py",
 ]
